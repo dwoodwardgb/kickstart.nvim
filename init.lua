@@ -23,6 +23,10 @@ vim.o.list = true
 vim.opt.listchars = { tab = '. ', trail = '·', nbsp = '␣' }
 vim.o.inccommand = 'nosplit'
 vim.o.cursorline = true -- Show which line your cursor is on
+vim.o.winborder = 'rounded' -- border on floats that don't set their own (LSP hover, blink.cmp, ...)
+-- The default guicursor names no highlight group, so the caret takes the terminal's own
+-- cursor color (black in a dark profile). Naming `Cursor` makes the colorscheme control it.
+vim.o.guicursor = 'n-v-c-sm:block-Cursor,i-ci-ve:ver25-Cursor,r-cr-o:hor20-Cursor,t:block-blinkon500-blinkoff500-TermCursor'
 vim.o.scrolloff = 2
 -- if performing an operation that would fail due to unsaved changes in the buffer (like `:q`),
 -- instead raise a dialog asking if you wish to save the current file(s)
@@ -349,35 +353,35 @@ local function tint_color(color, dr, dg, db)
   return math.max(0, math.min(255, r + dr)) * 0x10000 + math.max(0, math.min(255, g + dg)) * 0x100 + math.max(0, math.min(255, b + db))
 end
 
--- Only in gui/truecolor mode, make the Normal background pure white/black
--- instead of the default theme's grays. This must be registered *before* the
--- `*` handler below, because that one derives Folded/CursorLine from Normal's
--- background and ColorScheme callbacks run in registration order.
-vim.api.nvim_create_autocmd('ColorScheme', {
-  pattern = 'default',
-  callback = function()
-    if not vim.o.termguicolors then
-      return
-    end
-    local bg, fg
-    if vim.o.background == 'light' then
-      bg, fg = 0xffffff, 0x000000
-    else
-      bg, fg = 0x000000, 0xffffff
-    end
-    -- Override the background/foreground on the groups that make up the
-    -- general editor surface so it's pure white/black instead of gray.
-    for _, group in ipairs { 'Normal', 'NormalNC', 'SignColumn', 'EndOfBuffer', 'MsgArea' } do
-      -- link = false so linked groups resolve to real attributes; otherwise
-      -- nvim_set_hl would see `link` and ignore the bg/fg we set here.
-      ---@type vim.api.keyset.highlight
-      local hl = vim.api.nvim_get_hl(0, { name = group, link = false })
-      hl.bg = bg
-      hl.fg = hl.fg or fg
-      vim.api.nvim_set_hl(0, group, hl)
-    end
-  end,
-})
+-- -- Only in gui/truecolor mode, make the Normal background pure white/black
+-- -- instead of the default theme's grays. This must be registered *before* the
+-- -- `*` handler below, because that one derives Folded/CursorLine from Normal's
+-- -- background and ColorScheme callbacks run in registration order.
+-- vim.api.nvim_create_autocmd('ColorScheme', {
+--   pattern = 'default',
+--   callback = function()
+--     if not vim.o.termguicolors then
+--       return
+--     end
+--     local bg, fg
+--     if vim.o.background == 'light' then
+--       bg, fg = 0xffffff, 0x000000
+--     else
+--       bg, fg = 0x000000, 0xffffff
+--     end
+--     -- Override the background/foreground on the groups that make up the
+--     -- general editor surface so it's pure white/black instead of gray.
+--     for _, group in ipairs { 'Normal', 'NormalNC', 'SignColumn', 'EndOfBuffer', 'MsgArea' } do
+--       -- link = false so linked groups resolve to real attributes; otherwise
+--       -- nvim_set_hl would see `link` and ignore the bg/fg we set here.
+--       ---@type vim.api.keyset.highlight
+--       local hl = vim.api.nvim_get_hl(0, { name = group, link = false })
+--       hl.bg = bg
+--       hl.fg = hl.fg or fg
+--       vim.api.nvim_set_hl(0, group, hl)
+--     end
+--   end,
+-- })
 
 -- Alabaster's light background is off-white; force pure white.
 vim.api.nvim_create_autocmd('ColorScheme', {
@@ -427,6 +431,113 @@ vim.api.nvim_create_autocmd('ColorScheme', {
 
     if is_light and cursorline_tint_schemes[args.match] then
       vim.api.nvim_set_hl(0, 'CursorLine', { bg = tint_color(normal_bg, -8, -4, 12) })
+    end
+  end,
+})
+
+-- The native TypeScript server (`tsc`, TS >= 7) doesn't emit the semantic-token
+-- `local` modifier that vtsls/ts_ls do, so `@lsp.typemod.variable.local` never
+-- fires for it. Fake the modifier for servers whose legend lacks `local`: a
+-- variable token counts as local when an enclosing function declares that name
+-- (const/let/var, destructuring, for-in/of, catch). Approximate: it ignores
+-- shadowing and declaration order, but module-level names and imports stay plain.
+local js_function_nodes = {
+  function_declaration = true,
+  function_expression = true,
+  ['function'] = true,
+  generator_function = true,
+  generator_function_declaration = true,
+  arrow_function = true,
+  method_definition = true,
+}
+local js_filetypes = { javascript = true, javascriptreact = true, typescript = true, typescriptreact = true }
+
+-- Collect every identifier bound inside a binding pattern node.
+local function collect_pattern_names(node, buf, names)
+  local t = node:type()
+  if t == 'identifier' or t == 'shorthand_property_identifier_pattern' then
+    names[vim.treesitter.get_node_text(node, buf)] = true
+  end
+  for child in node:iter_children() do
+    -- `{ a: b }` binds b, not the key a; skip property keys.
+    if child:type() ~= 'property_identifier' then
+      collect_pattern_names(child, buf, names)
+    end
+  end
+end
+
+-- Names declared directly in `fn` (not in nested functions).
+local function collect_declared(fn, buf)
+  local names = {}
+  local function walk(node)
+    for child in node:iter_children() do
+      local t = child:type()
+      if js_function_nodes[t] then
+        -- nested function: its declarations belong to it, but its own name is ours
+        if t == 'function_declaration' or t == 'generator_function_declaration' then
+          local id = child:field('name')[1]
+          if id then
+            names[vim.treesitter.get_node_text(id, buf)] = true
+          end
+        end
+      else
+        if t == 'variable_declarator' then
+          for _, pat in ipairs(child:field 'name') do
+            collect_pattern_names(pat, buf, names)
+          end
+        elseif t == 'for_in_statement' then
+          for _, pat in ipairs(child:field 'left') do
+            collect_pattern_names(pat, buf, names)
+          end
+        elseif t == 'catch_clause' then
+          for _, pat in ipairs(child:field 'parameter') do
+            collect_pattern_names(pat, buf, names)
+          end
+        end
+        walk(child)
+      end
+    end
+  end
+  walk(fn)
+  return names
+end
+
+local declared_cache = {} -- [buf] = { tick = n, fns = { [node id] = names } }
+local function declared_in(fn, buf)
+  local tick = vim.b[buf].changedtick
+  local c = declared_cache[buf]
+  if not c or c.tick ~= tick then
+    c = { tick = tick, fns = {} }
+    declared_cache[buf] = c
+  end
+  local id = fn:id()
+  c.fns[id] = c.fns[id] or collect_declared(fn, buf)
+  return c.fns[id]
+end
+
+vim.api.nvim_create_autocmd('LspTokenUpdate', {
+  group = vim.api.nvim_create_augroup('fake-local-modifier', { clear = true }),
+  callback = function(args)
+    local token = args.data.token
+    if token.type ~= 'variable' or not js_filetypes[vim.bo[args.buf].filetype] then
+      return
+    end
+    local client = vim.lsp.get_client_by_id(args.data.client_id)
+    local sem = client and client.server_capabilities.semanticTokensProvider
+    if not sem or vim.list_contains(sem.legend.tokenModifiers, 'local') then
+      return -- server reports `local` itself
+    end
+    local ok, node = pcall(vim.treesitter.get_node, { bufnr = args.buf, pos = { token.line, token.start_col } })
+    if not ok or not node then
+      return
+    end
+    local name = vim.api.nvim_buf_get_text(args.buf, token.line, token.start_col, token.line, token.end_col, {})[1]
+    while node do
+      if js_function_nodes[node:type()] and declared_in(node, args.buf)[name] then
+        vim.lsp.semantic_tokens.highlight_token(token, args.buf, args.data.client_id, '@lsp.typemod.variable.local')
+        return
+      end
+      node = node:parent()
     end
   end,
 })
@@ -574,6 +685,12 @@ require('lazy').setup({
         changedelete = { text = '~' },
       },
     },
+  },
+  {
+    'MeanderingProgrammer/render-markdown.nvim',
+    -- dependencies = { 'nvim-treesitter/nvim-treesitter', 'nvim-tree/nvim-web-devicons' },
+    dependencies = { 'nvim-treesitter/nvim-treesitter' },
+    ft = { 'markdown' },
   },
   {
     'nvim-tree/nvim-tree.lua',
@@ -919,6 +1036,14 @@ require('lazy').setup({
         }
       end, { desc = '[F]ind in files' })
 
+      vim.keymap.set('n', '<leader>F', function()
+        builtin.live_grep {
+          layout_strategy = 'vertical',
+          prompt_title = 'Exact Grep',
+          additional_args = { '--fixed-strings', '--word-regexp', '--case-sensitive' },
+        }
+      end, { desc = '[F]ind exact in files' })
+
       vim.keymap.set('n', '<leader><leader>', function()
         builtin.buffers(dropdownTheme)
       end, { desc = '[ ] Find existing buffers' })
@@ -1063,7 +1188,7 @@ require('lazy').setup({
       -- See :help vim.diagnostic.Opts
       vim.diagnostic.config {
         severity_sort = true,
-        float = { border = 'rounded', source = 'if_many' },
+        float = { source = 'if_many' }, -- border comes from 'winborder'
         underline = { severity = vim.diagnostic.severity.ERROR },
         signs = vim.g.have_nerd_font and {
           text = {
@@ -1549,6 +1674,7 @@ require('lazy').setup({
           '#FBBF24',
         },
         info = {
+          'BlankTodoInfo', -- defined by the `blank` colorscheme only; skipped elsewhere
           'Comment',
           -- 'DiagnosticInfo',
           'Title', -- often distinct in schemes that weak DiagnosticInfo
